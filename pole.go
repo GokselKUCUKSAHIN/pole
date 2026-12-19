@@ -1,17 +1,21 @@
 package pole
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/BurntSushi/toml"
-	"github.com/GokselKUCUKSAHIN/pole/internal"
-	"gopkg.in/yaml.v3"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/BurntSushi/toml"
+	"github.com/GokselKUCUKSAHIN/pole/internal"
+	"gopkg.in/yaml.v3"
 )
 
 func triggerOnChange(oldObj, newObj any) {
@@ -78,10 +82,46 @@ type GenericFileReader[T any] interface {
 type UnmarshalFunc = func(data []byte, v any) error
 
 var unmarshalFuncs = map[string]UnmarshalFunc{
-	".json": json.Unmarshal,
-	".yaml": yaml.Unmarshal,
-	".yml":  yaml.Unmarshal,
-	".toml": toml.Unmarshal,
+	".json": unmarshalJSON,
+	".yaml": unmarshalYAML,
+	".yml":  unmarshalYAML,
+	".toml": unmarshalTOML,
+}
+
+func unmarshalJSON(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return fmt.Errorf("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func unmarshalYAML(data []byte, v any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	return nil
+}
+
+func unmarshalTOML(data []byte, v any) error {
+	md, err := toml.Decode(string(data), v)
+	if err != nil {
+		return err
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, key := range undecoded {
+			keys = append(keys, key.String())
+		}
+		return fmt.Errorf("unknown toml keys: %s", strings.Join(keys, ", "))
+	}
+	return nil
 }
 
 func resolveUnmarshalFunc(filePath string) (UnmarshalFunc, error) {
@@ -92,9 +132,68 @@ func resolveUnmarshalFunc(filePath string) (UnmarshalFunc, error) {
 	return nil, fmt.Errorf("unknown file type %q, supported file types are: json, yaml, toml", ext)
 }
 
+func validateStructType[T any]() error {
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	if t.Kind() != reflect.Struct {
+		return fmt.Errorf("pole: T must be a struct, got %s", t.Kind())
+	}
+	return nil
+}
+
+func exportedName(name string) bool {
+	if name == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(name)
+	return unicode.IsUpper(r)
+}
+
+func validateOnChangeHooks[T any]() error {
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	ptrType := reflect.PointerTo(t)
+
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		methodName := field.Tag.Get("onChange")
+		if methodName == "" {
+			continue
+		}
+		if field.PkgPath != "" {
+			return fmt.Errorf("pole: onChange on unexported field %s", field.Name)
+		}
+		if !exportedName(methodName) {
+			return fmt.Errorf("pole: onChange method %q must be exported", methodName)
+		}
+
+		method, ok := ptrType.MethodByName(methodName)
+		if !ok {
+			return fmt.Errorf("pole: onChange method %s not found on *%s", methodName, t.Name())
+		}
+
+		in := method.Type.NumIn() - 1
+		switch in {
+		case 0:
+		case 1:
+			if method.Type.In(1) != field.Type {
+				return fmt.Errorf("pole: onChange method %s argument type %s does not match field %s type %s",
+					methodName, method.Type.In(1), field.Name, field.Type)
+			}
+		case 2:
+			if method.Type.In(1) != field.Type || method.Type.In(2) != field.Type {
+				return fmt.Errorf("pole: onChange method %s argument types do not match field %s type %s",
+					methodName, field.Name, field.Type)
+			}
+		default:
+			return fmt.Errorf("pole: onChange method %s must accept 0, 1, or 2 arguments", methodName)
+		}
+	}
+	return nil
+}
+
 type FileReader[T any] struct {
 	filePath      string
 	current       *T
+	lastRaw       []byte
 	mu            sync.RWMutex
 	checkInterval time.Duration
 	activeWatcher *internal.FileWatcher
@@ -103,7 +202,16 @@ type FileReader[T any] struct {
 func (reader *FileReader[T]) Current() *T {
 	reader.mu.RLock()
 	defer reader.mu.RUnlock()
-	return reader.current
+	return cloneStruct(reader.current)
+}
+
+func (reader *FileReader[T]) Close() {
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	if reader.activeWatcher != nil {
+		reader.activeWatcher.Stop()
+		reader.activeWatcher = nil
+	}
 }
 
 func Read[T any](filePath string, opts ...func(*FileReader[T])) (*FileReader[T], error) {
@@ -112,6 +220,15 @@ func Read[T any](filePath string, opts ...func(*FileReader[T])) (*FileReader[T],
 	}
 	for _, opt := range opts {
 		opt(reader)
+	}
+	if reader.checkInterval <= 0 {
+		return nil, fmt.Errorf("pole: check interval must be positive")
+	}
+	if err := validateStructType[T](); err != nil {
+		return nil, err
+	}
+	if err := validateOnChangeHooks[T](); err != nil {
+		return nil, err
 	}
 	if err := reader.load(filePath); err != nil {
 		return nil, err
@@ -125,19 +242,42 @@ func WithCheckInterval[T any](d time.Duration) func(*FileReader[T]) {
 	}
 }
 
-func (reader *FileReader[T]) genericReader(filePath string) (*T, error) {
+func (reader *FileReader[T]) genericReader(filePath string) (*T, []byte, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	unmarshal, err := resolveUnmarshalFunc(filePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var conf T
-	err = unmarshal(data, &conf)
-	return &conf, err
+	if err = unmarshal(data, &conf); err != nil {
+		return nil, nil, err
+	}
+	return &conf, data, nil
+}
+
+func (reader *FileReader[T]) reload() bool {
+	newFile, data, err := reader.genericReader(reader.filePath)
+	if err != nil {
+		logErrorf("%s file error. file could not read. reason: %s", reader.filePath, err.Error())
+		return false
+	}
+
+	reader.mu.Lock()
+	if bytes.Equal(data, reader.lastRaw) {
+		reader.mu.Unlock()
+		return true
+	}
+	oldFile := reader.current
+	reader.current = newFile
+	reader.lastRaw = append([]byte(nil), data...)
+	reader.mu.Unlock()
+
+	triggerOnChange(oldFile, newFile)
+	return true
 }
 
 func (reader *FileReader[T]) load(filePath string) error {
@@ -145,34 +285,21 @@ func (reader *FileReader[T]) load(filePath string) error {
 		reader.activeWatcher.Stop()
 	}
 
-	file, err := reader.genericReader(filePath)
+	file, data, err := reader.genericReader(filePath)
 	if err != nil {
 		return err
 	}
 	reader.filePath = filePath
 	reader.mu.Lock()
 	reader.current = file
+	reader.lastRaw = append([]byte(nil), data...)
 	reader.mu.Unlock()
 
-	watcher := internal.NewFileWatcher(filePath, reader.checkInterval, func() {
-		newFile, err := reader.genericReader(filePath)
-		if err != nil {
-			logErrorf("%s file error. file could not read. reason: %s", filePath, err.Error())
-			return
-		}
-		reader.mu.Lock()
-		oldFile := reader.current
-		reader.current = newFile
-		reader.mu.Unlock()
-
-		triggerOnChange(oldFile, newFile)
-	})
+	watcher := internal.NewFileWatcher(filePath, reader.checkInterval, reader.reload)
 	if err = watcher.Start(); err != nil {
-		logErrorf("failed to start config file watcher")
-	} else {
-		reader.activeWatcher = watcher
+		return fmt.Errorf("failed to start config file watcher: %w", err)
 	}
-
+	reader.activeWatcher = watcher
 	return nil
 }
 

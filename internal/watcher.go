@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -8,8 +10,9 @@ import (
 
 type FileWatcher struct {
 	path          string
-	onChange      func()
+	onChange      func() bool
 	checkInterval time.Duration
+	lastContent   []byte
 	done          chan struct{}
 	startOnce     sync.Once
 	stopOnce      sync.Once
@@ -18,7 +21,7 @@ type FileWatcher struct {
 func NewFileWatcher(
 	path string,
 	checkInterval time.Duration,
-	onChange func(),
+	onChange func() bool,
 ) *FileWatcher {
 	return &FileWatcher{
 		path:          path,
@@ -32,16 +35,18 @@ func (w *FileWatcher) Start() error {
 	if w.onChange == nil {
 		return nil
 	}
+	if w.checkInterval <= 0 {
+		return fmt.Errorf("check interval must be positive")
+	}
 
 	var startErr error
 	w.startOnce.Do(func() {
-		info, err := os.Stat(w.path)
+		data, err := os.ReadFile(w.path)
 		if err != nil {
 			startErr = err
 			return
 		}
-
-		lastModTime := info.ModTime()
+		w.lastContent = append([]byte(nil), data...)
 
 		go func() {
 			now := time.Now()
@@ -57,7 +62,7 @@ func (w *FileWatcher) Start() error {
 			case <-initialTimer.C:
 			}
 
-			w.checkAndNotify(&lastModTime)
+			w.checkAndNotify()
 
 			ticker := time.NewTicker(w.checkInterval)
 			defer ticker.Stop()
@@ -67,7 +72,7 @@ func (w *FileWatcher) Start() error {
 				case <-w.done:
 					return
 				case <-ticker.C:
-					w.checkAndNotify(&lastModTime)
+					w.checkAndNotify()
 				}
 			}
 		}()
@@ -82,14 +87,17 @@ func (w *FileWatcher) Stop() {
 	})
 }
 
-func (w *FileWatcher) checkAndNotify(lastModTime *time.Time) {
-	fileInfo, err := os.Stat(w.path)
+func (w *FileWatcher) checkAndNotify() {
+	data, err := os.ReadFile(w.path)
 	if err != nil {
 		return
 	}
 
-	if fileInfo.ModTime().After(*lastModTime) {
-		*lastModTime = fileInfo.ModTime()
-		w.onChange()
+	if bytes.Equal(data, w.lastContent) {
+		return
+	}
+
+	if w.onChange() {
+		w.lastContent = append([]byte(nil), data...)
 	}
 }
