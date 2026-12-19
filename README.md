@@ -9,11 +9,11 @@ It is designed to provide dynamic, file-driven feature flag management with hot-
 
 * Generic, type-safe flag configuration using Go generics
 * File-based configuration (JSON, YAML, TOML support via extension)
-* Automatic hot-reloading via file watcher
+* Automatic hot-reloading by polling file content
 * Field-level change detection
 * Reflection-based callback system (`onChange` tags)
 * Minimal and dependency-light design
-* Extensible architecture for additional formats
+* Strict decoding: unknown keys return an error
 
 ---
 
@@ -27,11 +27,13 @@ go get github.com/GokselKUCUKSAHIN/pole
 
 # Supported Formats
 
-| Format | Extensions                   |
-| ------ | ---------------------------- |
-| JSON   | `.json`                      |
-| YAML   | `.yaml`, `.yml`              |
-| TOML   | `.toml` (optional extension) |
+| Format | Extensions     |
+| ------ | -------------- |
+| JSON   | `.json`        |
+| YAML   | `.yaml`, `.yml` |
+| TOML   | `.toml`        |
+
+`T` must be a struct. File keys must match the struct tags, or the default key rules of the selected format.
 
 ---
 
@@ -41,8 +43,8 @@ Define your feature flags as a struct:
 
 ```go
 type Flags struct {
-	NewCheckout bool `yaml:"newCheckout" onChange:"OnNewCheckoutChanged"`
-	BetaMode    bool `yaml:"betaMode" onChange:"OnBetaModeChanged"`
+	NewCheckout bool `json:"newCheckout" yaml:"newCheckout" toml:"newCheckout" onChange:"OnNewCheckoutChanged"`
+	BetaMode    bool `json:"betaMode" yaml:"betaMode" toml:"betaMode" onChange:"OnBetaModeChanged"`
 }
 ```
 
@@ -50,31 +52,47 @@ Load flags from a file:
 
 ```go
 func main() {
-	flags, err := pole.Read[Flags]("flags.yaml")
+	reader, err := pole.Read[Flags]("flags.yaml")
 	if err != nil {
 		panic(err)
 	}
+	defer reader.Close()
 
-	fmt.Println(flags.BetaMode)
+	fmt.Println(reader.Current().BetaMode)
 }
 ```
+
+`Read` returns a `*FileReader[T]`. Call `Current()` whenever you need the latest values. `Current()` returns a copy, so mutating the returned struct does not change the stored flags.
+
+The default poll interval is 5 seconds. Override it with `WithCheckInterval`:
+
+```go
+reader, err := pole.Read[Flags]("flags.yaml", pole.WithCheckInterval[Flags](time.Second))
+```
+
+Call `Close()` to stop watching the file. After `Close()`, `Current()` still returns the last loaded values.
 
 ---
 
 # Hot Reloading
 
-Once loaded, Pole watches the file for changes automatically.
-When a change is detected:
+Once loaded, Pole watches the file automatically.
+When file content changes:
 
 * The file is re-parsed
 * The previous and new values are compared
 * Changed fields trigger their associated callbacks
 
+If a reload fails, Pole keeps the last valid values and retries on the next poll.
+
+Unknown keys fail both the initial `Read` and later reloads.
+
 ---
 
 # Change Handlers
 
-You can react to flag changes using method hooks.
+You can react to flag changes using exported method hooks on `*T`.
+Invalid hook names or signatures make `Read` return an error.
 
 ### Signature Options
 
@@ -104,14 +122,28 @@ func (f *Flags) OnBetaModeChanged(old, new bool) {
 
 ---
 
+# Runnable Examples
+
+Each format has its own program and flag file:
+
+```bash
+go run ./examples/json
+go run ./examples/yaml
+go run ./examples/toml
+```
+
+Edit `examples/json/flags.json`, `examples/yaml/flags.yaml`, or `examples/toml/flags.toml` while the matching program is running to see reload and `onChange` hooks.
+
+---
+
 # Configuration Examples
 
 ## JSON
 
 ```json
 {
-  "NewCheckout": true,
-  "BetaMode": false
+  "newCheckout": true,
+  "betaMode": false
 }
 ```
 
@@ -120,8 +152,8 @@ func (f *Flags) OnBetaModeChanged(old, new bool) {
 ## YAML
 
 ```yaml
-NewCheckout: true
-BetaMode: false
+newCheckout: true
+betaMode: false
 ```
 
 ---
@@ -129,9 +161,22 @@ BetaMode: false
 ## TOML
 
 ```toml
-NewCheckout = true
-BetaMode = false
+newCheckout = true
+betaMode = false
 ```
+
+---
+
+# Local Integration Tests
+
+Docker Compose starts sample apps that load JSON, YAML, and TOML flag files from a mounted volume.
+The integration tests update those files on the host and assert reload, hooks, replica sync, and failed-reload recovery.
+
+```bash
+make integration
+```
+
+This builds the Compose services, runs `go test -tags=integration ./integration`, then shuts the stack down.
 
 ---
 
@@ -140,7 +185,7 @@ BetaMode = false
 Pole uses a generic file reader internally that:
 
 1. Loads configuration into a typed struct (`T`)
-2. Watches the file for changes
+2. Polls the file content on the configured interval
 3. On update:
 
     * Parses the new file
