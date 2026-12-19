@@ -70,6 +70,17 @@ The default poll interval is 5 seconds. Override it with `WithCheckInterval`:
 reader, err := pole.Read[Flags]("flags.yaml", pole.WithCheckInterval[Flags](time.Second))
 ```
 
+Unknown keys fail by default. Allow them with `WithUnknownFields`. Reload failures are written to stdout unless `WithErrorHandler` is set:
+
+```go
+reader, err := pole.Read[Flags]("flags.yaml",
+	pole.WithUnknownFields[Flags](),
+	pole.WithErrorHandler[Flags](func(path string, err error) {
+		log.Printf("reload %s: %v", path, err)
+	}),
+)
+```
+
 Call `Close()` to stop watching the file. After `Close()`, `Current()` still returns the last loaded values.
 
 ---
@@ -85,7 +96,7 @@ When file content changes:
 
 If a reload fails, Pole keeps the last valid values and retries on the next poll.
 
-Unknown keys fail both the initial `Read` and later reloads.
+Unknown keys fail both the initial `Read` and later reloads, unless `WithUnknownFields` is set. Failed reloads keep the last valid values. By default the failure is written to stdout; `WithErrorHandler` receives the path and error instead.
 
 ---
 

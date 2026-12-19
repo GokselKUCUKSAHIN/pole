@@ -169,6 +169,55 @@ func TestRead_UnknownTOMLField(t *testing.T) {
 	}
 }
 
+func TestRead_UnknownFieldsAllowed(t *testing.T) {
+	path := createTempJSON(t, `{"name":"test","value":1,"enabled":true,"extra":true}`)
+	reader, err := Read[testConfig](path, WithUnknownFields[testConfig]())
+	if err != nil {
+		t.Fatalf("expected unknown JSON field to be ignored: %v", err)
+	}
+	defer reader.Close()
+	if reader.Current().Name != "test" {
+		t.Errorf("unexpected values: %+v", reader.Current())
+	}
+}
+
+func TestReload_ErrorHandlerReplacesStdout(t *testing.T) {
+	path := createTempJSON(t, `{"name":"test","value":1,"enabled":true}`)
+	var calls atomic.Int32
+	reader, err := Read[testConfig](path,
+		WithCheckInterval[testConfig](50*time.Millisecond),
+		WithErrorHandler[testConfig](func(gotPath string, err error) {
+			if gotPath != path {
+				t.Errorf("handler path = %q, want %q", gotPath, path)
+			}
+			if err == nil {
+				t.Error("expected reload error")
+			}
+			calls.Add(1)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer reader.Close()
+
+	if err := os.WriteFile(path, []byte(`{"name":`), 0644); err != nil {
+		t.Fatalf("failed to write invalid config: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if calls.Load() > 0 {
+			if reader.Current().Name != "test" {
+				t.Errorf("failed reload changed current config: %+v", reader.Current())
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected error handler to be called after invalid reload")
+}
+
 func TestRead_YAMLWrongKeyIsError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "flags.yaml")

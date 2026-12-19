@@ -79,18 +79,11 @@ type GenericFileReader[T any] interface {
 	Read(filePath string) (*T, error)
 }
 
-type UnmarshalFunc = func(data []byte, v any) error
-
-var unmarshalFuncs = map[string]UnmarshalFunc{
-	".json": unmarshalJSON,
-	".yaml": unmarshalYAML,
-	".yml":  unmarshalYAML,
-	".toml": unmarshalTOML,
-}
-
-func unmarshalJSON(data []byte, v any) error {
+func unmarshalJSON(data []byte, v any, allowUnknownFields bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
+	if !allowUnknownFields {
+		dec.DisallowUnknownFields()
+	}
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
@@ -100,19 +93,22 @@ func unmarshalJSON(data []byte, v any) error {
 	return nil
 }
 
-func unmarshalYAML(data []byte, v any) error {
+func unmarshalYAML(data []byte, v any, allowUnknownFields bool) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
+	dec.KnownFields(!allowUnknownFields)
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
 	return nil
 }
 
-func unmarshalTOML(data []byte, v any) error {
+func unmarshalTOML(data []byte, v any, allowUnknownFields bool) error {
 	md, err := toml.Decode(string(data), v)
 	if err != nil {
 		return err
+	}
+	if allowUnknownFields {
+		return nil
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
@@ -122,14 +118,6 @@ func unmarshalTOML(data []byte, v any) error {
 		return fmt.Errorf("unknown toml keys: %s", strings.Join(keys, ", "))
 	}
 	return nil
-}
-
-func resolveUnmarshalFunc(filePath string) (UnmarshalFunc, error) {
-	ext := strings.ToLower(filepath.Ext(filePath))
-	if fn, ok := unmarshalFuncs[ext]; ok {
-		return fn, nil
-	}
-	return nil, fmt.Errorf("unknown file type %q, supported file types are: json, yaml, toml", ext)
 }
 
 func validateStructType[T any]() error {
@@ -191,12 +179,14 @@ func validateOnChangeHooks[T any]() error {
 }
 
 type FileReader[T any] struct {
-	filePath      string
-	current       *T
-	lastRaw       []byte
-	mu            sync.RWMutex
-	checkInterval time.Duration
-	activeWatcher *internal.FileWatcher
+	filePath           string
+	current            *T
+	lastRaw            []byte
+	mu                 sync.RWMutex
+	checkInterval      time.Duration
+	allowUnknownFields bool
+	onError            func(path string, err error)
+	activeWatcher      *internal.FileWatcher
 }
 
 func (reader *FileReader[T]) Current() *T {
@@ -242,27 +232,60 @@ func WithCheckInterval[T any](d time.Duration) func(*FileReader[T]) {
 	}
 }
 
+// WithUnknownFields allows config files to contain keys that are not present on T.
+// The default remains strict: unknown keys fail Read and later reloads.
+func WithUnknownFields[T any]() func(*FileReader[T]) {
+	return func(r *FileReader[T]) {
+		r.allowUnknownFields = true
+	}
+}
+
+// WithErrorHandler replaces the default stdout error log used when a reload fails.
+func WithErrorHandler[T any](handler func(path string, err error)) func(*FileReader[T]) {
+	return func(r *FileReader[T]) {
+		r.onError = handler
+	}
+}
+
 func (reader *FileReader[T]) genericReader(filePath string) (*T, []byte, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	unmarshal, err := resolveUnmarshalFunc(filePath)
-	if err != nil {
-		return nil, nil, err
-	}
 	var conf T
-	if err = unmarshal(data, &conf); err != nil {
+	if err = reader.unmarshal(filePath, data, &conf); err != nil {
 		return nil, nil, err
 	}
 	return &conf, data, nil
 }
 
+func (reader *FileReader[T]) unmarshal(filePath string, data []byte, v any) error {
+	ext := strings.ToLower(filepath.Ext(filePath))
+	switch ext {
+	case ".json":
+		return unmarshalJSON(data, v, reader.allowUnknownFields)
+	case ".yaml", ".yml":
+		return unmarshalYAML(data, v, reader.allowUnknownFields)
+	case ".toml":
+		return unmarshalTOML(data, v, reader.allowUnknownFields)
+	default:
+		return fmt.Errorf("unknown file type %q, supported file types are: json, yaml, toml", ext)
+	}
+}
+
+func (reader *FileReader[T]) reportError(err error) {
+	if reader.onError != nil {
+		reader.onError(reader.filePath, err)
+		return
+	}
+	logErrorf("%s file error. file could not read. reason: %s", reader.filePath, err.Error())
+}
+
 func (reader *FileReader[T]) reload() bool {
 	newFile, data, err := reader.genericReader(reader.filePath)
 	if err != nil {
-		logErrorf("%s file error. file could not read. reason: %s", reader.filePath, err.Error())
+		reader.reportError(err)
 		return false
 	}
 
