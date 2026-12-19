@@ -1,0 +1,9 @@
+.git
+.idea
+.github
+examples
+main
+config.json
+config.toml2
+integration/data
+**/*_test.go

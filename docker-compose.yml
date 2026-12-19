@@ -1,0 +1,72 @@
+services:
+  app-json:
+    build:
+      context: .
+      dockerfile: integration/Dockerfile
+    ports:
+      - "18081:8080"
+    volumes:
+      - ./integration/data:/flags
+    environment:
+      FLAGS_PATH: /flags/flags.json
+      CHECK_INTERVAL: 200ms
+      PORT: "8080"
+    healthcheck:
+      test: ["CMD", "/pole-app", "-healthcheck"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  app-json-replica:
+    build:
+      context: .
+      dockerfile: integration/Dockerfile
+    ports:
+      - "18082:8080"
+    volumes:
+      - ./integration/data:/flags
+    environment:
+      FLAGS_PATH: /flags/flags.json
+      CHECK_INTERVAL: 200ms
+      PORT: "8080"
+    healthcheck:
+      test: ["CMD", "/pole-app", "-healthcheck"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  app-yaml:
+    build:
+      context: .
+      dockerfile: integration/Dockerfile
+    ports:
+      - "18083:8080"
+    volumes:
+      - ./integration/data:/flags
+    environment:
+      FLAGS_PATH: /flags/flags.yaml
+      CHECK_INTERVAL: 200ms
+      PORT: "8080"
+    healthcheck:
+      test: ["CMD", "/pole-app", "-healthcheck"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  app-toml:
+    build:
+      context: .
+      dockerfile: integration/Dockerfile
+    ports:
+      - "18084:8080"
+    volumes:
+      - ./integration/data:/flags
+    environment:
+      FLAGS_PATH: /flags/flags.toml
+      CHECK_INTERVAL: 200ms
+      PORT: "8080"
+    healthcheck:
+      test: ["CMD", "/pole-app", "-healthcheck"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
