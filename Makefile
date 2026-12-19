@@ -9,17 +9,17 @@ tag_and_push:
 
 # Test commands
 test:
-	go test -v
+	go test ./... -v
 
 test-verbose:
-	go test -v -cover
+	go test ./... -v -cover
 
 test-coverage:
-	go test -cover -coverprofile=coverage.out
+	go test ./... -cover -coverprofile=coverage.out
 	go tool cover -func=coverage.out
 
 test-coverage-html:
-	go test -cover -coverprofile=coverage.out
+	go test ./... -cover -coverprofile=coverage.out
 	go tool cover -html=coverage.out
 
 test-all: test-verbose test-coverage
